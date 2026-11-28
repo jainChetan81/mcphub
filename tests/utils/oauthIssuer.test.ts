@@ -105,6 +105,15 @@ describe('oauthIssuer (RFC 9207 iss validation)', () => {
       expect(result).toEqual({ valid: true, checked: true });
     });
 
+    it('ignores trailing slashes when comparing the iss', () => {
+      expect(
+        validateAuthorizationIss({
+          iss: 'https://as.example.com/',
+          configuredIssuer: 'https://as.example.com',
+        }),
+      ).toEqual({ valid: true, checked: true });
+    });
+
     it('rejects a mismatched iss before the code is redeemed', () => {
       const result = validateAuthorizationIss({
         iss: 'https://evil.example.com',

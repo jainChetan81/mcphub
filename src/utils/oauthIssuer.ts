@@ -25,6 +25,11 @@ export type IssValidationResult =
   | { valid: true; checked: true }
   | { valid: false; checked: true; reason: string };
 
+const normalizeIss = (value: string | undefined): string | undefined => {
+  if (!value) return undefined;
+  return value.replace(/\/+$/, '');
+};
+
 const originOf = (url: string | undefined): string | undefined => {
   if (!url) {
     return undefined;
@@ -75,7 +80,11 @@ export const validateAuthorizationIss = (
     return { valid: true, checked: false };
   }
 
-  if (expected.includes(iss)) {
+  // Ignore trailing slashes: an issuer may advertise or return the same
+  // identifier with or without one (this broke the Tavily login flow).
+  const normIss = normalizeIss(iss);
+  const normExpected = expected.map(normalizeIss);
+  if (normIss !== undefined && normExpected.includes(normIss)) {
     return { valid: true, checked: true };
   }
 

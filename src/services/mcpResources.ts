@@ -276,6 +276,30 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
     return enabled.filter((template) => selected.has(template.uriTemplate));
   };
 
+  // Reconfirm group/server policy after an on-demand wake: the server may
+  // have restarted with different resources, or the group policy may have
+  // changed while it was disconnected. Returns false when the read must not
+  // proceed against this server.
+  const isCurrentResourceReadAllowed = async (
+    serverInfo: ServerInfo,
+    uri: string,
+    group: string | undefined,
+  ): Promise<boolean> => {
+    const serverConfig = await getServerDao().findById(serverInfo.name);
+    if (serverConfig?.enabled === false) return false;
+    if (serverConfig?.resources?.[uri]?.enabled === false) return false;
+    const { filteredServerInfos, serverConfigsByName } =
+      await getFilteredServerInfosForGroup(group);
+    if (!filteredServerInfos.includes(serverInfo)) return false;
+    const allowed = await filterResourcesByGroup(
+      group,
+      serverInfo.name,
+      [{ uri }],
+      serverConfigsByName.get(serverInfo.name),
+    );
+    return allowed.length > 0;
+  };
+
   const findResourceTemplateServer = async (
     uri: string,
     lookupGroup: string | undefined,
@@ -373,6 +397,8 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
         try {
           if (server.config?.startOnDemand && !server.client) {
             await ensureServerReady(server);
+            if (!(await isCurrentResourceReadAllowed(server, uri, lookupGroup)))
+              throw new Error(`Resource not found: ${uri}`);
           }
           server.lastUsedAt = Date.now();
           if (!server.client) throw new Error(`Resource not found: ${uri}`);
@@ -455,6 +481,8 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
           if (templateServer.config?.startOnDemand) {
             if (!templateServer.client) {
               await ensureServerReady(templateServer);
+              if (!(await isCurrentResourceReadAllowed(templateServer, uri, lookupGroup)))
+                throw new Error(`Resource not found: ${uri}`);
             }
             templateServer.lastUsedAt = Date.now();
           }
