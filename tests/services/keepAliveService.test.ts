@@ -458,6 +458,51 @@ describe('setupClientKeepAlive', () => {
     expect(live.keepAliveIntervalId).toBeDefined();
   });
 
+  it('stops without pinging when the entry is replaced with a different timer', async () => {
+    jest.useFakeTimers();
+    const ping = jest.fn().mockResolvedValue({});
+    const serverInfo = makeServerInfo(
+      new StreamableHTTPClientTransport(new URL('https://example.com/mcp')),
+      ping,
+    );
+    let live: ServerInfo | undefined = serverInfo;
+    await setupClientKeepAlive(
+      serverInfo,
+      { type: 'streamable-http', url: 'https://example.com/mcp', enableKeepAlive: true },
+      { getServerInfo: () => live },
+    );
+    live = { ...serverInfo, keepAliveIntervalId: undefined } as ServerInfo;
+    await jest.advanceTimersByTimeAsync(60000);
+    expect(ping).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('discards a ping result when the entry is swapped mid-flight', async () => {
+    jest.useFakeTimers();
+    let releasePing!: () => void;
+    const gate = new Promise<void>((resolve) => (releasePing = resolve));
+    const ping = jest.fn().mockImplementation(() => gate.then(() => ({})));
+    const serverInfo = makeServerInfo(
+      new StreamableHTTPClientTransport(new URL('https://example.com/mcp')),
+      ping,
+      'disconnected',
+    );
+    let live: ServerInfo | undefined = serverInfo;
+    await setupClientKeepAlive(
+      serverInfo,
+      { type: 'streamable-http', url: 'https://example.com/mcp', enableKeepAlive: true },
+      { getServerInfo: () => live },
+    );
+    // The entry is removed while the ping is in flight: the late result must
+    // not resurrect it.
+    await jest.advanceTimersByTimeAsync(60000);
+    expect(ping).toHaveBeenCalledTimes(1);
+    live = undefined;
+    releasePing();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(serverInfo.status).toBe('disconnected');
+  });
+
   it('does not schedule checks for stdio servers', async () => {
     jest.useFakeTimers();
     const serverInfo = makeServerInfo(undefined, jest.fn());

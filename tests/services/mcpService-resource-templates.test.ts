@@ -673,6 +673,34 @@ describe('resources/read through upstream resource templates', () => {
       expect(result.contents[0].text).toBe('Error: Error | Resource not found: ui://missing.html');
     });
 
+    it('rechecks policy after waking a cold on-demand ui:// candidate', async () => {
+      const alpha = addUpstream('alpha', []);
+      mockFindById.mockImplementation(async (name: string) =>
+        makeServerConfig(name, { startOnDemand: true })
+      );
+      const createTransportSpy = jest
+        .spyOn(mcpService, 'createTransportFromConfig')
+        .mockResolvedValue({} as any);
+      try {
+        await start('alpha');
+        const server = getServerByName('alpha')!;
+        (server as any).config = { ...(server.config as object), startOnDemand: true, type: 'stdio', command: 'node' };
+        server.status = 'disconnected';
+        (server as any).client = undefined;
+        const routeServer = await getMcpServer('apps-session', 'alpha');
+        (routeServer as any)._clientCapabilities = MCP_APPS_CAPABILITIES;
+        createTransportSpy.mockClear();
+        const result = await read('ui://widget.html', 'apps-session');
+        expect(createTransportSpy).toHaveBeenCalledTimes(1);
+        expect(alpha.readResource).toHaveBeenCalledWith({ uri: 'ui://widget.html' });
+        expect(result.contents[0].text).toBe('alpha:ui://widget.html');
+      } finally {
+        createTransportSpy.mockRestore();
+        const server = getServerByName('alpha');
+        if (server?.idleTimeoutId) clearTimeout(server.idleTimeoutId);
+      }
+    });
+
     it('serves a dynamic ui:// resource on an Apps route as before', async () => {
       const alpha = addUpstream('alpha', []);
       await start('alpha');

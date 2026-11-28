@@ -1734,12 +1734,18 @@ const saveToolsAsVectorEmbeddingsOnce = async (
     });
     if (!persisted) return;
 
-    if (!partial && failedToolCount > 0 && toolEmbeddings.length === 0) {
+    if (failedToolCount > 0 && toolEmbeddings.length === 0) {
       emitProgress(toolEmbeddings.length, 'error');
       throw new Error(`All ${failedToolCount} tool embeddings failed for server ${serverName}`);
     }
 
-    emitProgress(toolEmbeddings.length, 'completed');
+    // A degraded sync still resolves with the tools that embedded, but it must
+    // not report a clean completion: dropped tools keep blank hashes so the next
+    // sync retries them.
+    emitProgress(
+      toolEmbeddings.length,
+      failedToolCount > 0 ? 'error' : 'completed',
+    );
 
     if (vectorDimensionsReset) {
       triggerFullEmbeddingResync(`Vector dimensions changed while syncing server "${serverName}"`);

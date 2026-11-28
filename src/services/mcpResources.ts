@@ -278,38 +278,35 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
 
   // Reconfirm group/server policy after an on-demand wake: the server may
   // have restarted with different resources, or the group policy may have
-  // changed while it was disconnected. Identity is checked by name because
-  // a reconnect may have replaced the ServerInfo object. Returns false when
-  // the read must not proceed against this server.
-  const isCurrentResourceReadAllowed = async (
+  // changed while it was disconnected. Returns the live ServerInfo when the
+  // read may proceed, or undefined when it must not. Identity is resolved by
+  // name because a reconnect may have replaced the ServerInfo object, so
+  // callers must use the returned entry for the check and the read.
+  const resolveAllowedServer = async (
     serverInfo: ServerInfo,
     uri: string,
     group: string | undefined,
     matchTemplate = false,
-  ): Promise<boolean> => {
+  ): Promise<ServerInfo | undefined> => {
     const serverConfig = await getServerDao().findById(serverInfo.name);
-    if (serverConfig?.enabled === false) return false;
-    if (serverConfig?.resources?.[uri]?.enabled === false) return false;
+    if (serverConfig?.enabled === false) return undefined;
+    if (serverConfig?.resources?.[uri]?.enabled === false) return undefined;
     const { filteredServerInfos, serverConfigsByName } =
       await getFilteredServerInfosForGroup(group);
-    if (!filteredServerInfos.some((info) => info.name === serverInfo.name)) return false;
-    const groupServerConfig = serverConfigsByName.get(serverInfo.name);
-    const groupConfig = await getGroupServerConfig(group, serverInfo.name, groupServerConfig);
+    const live = filteredServerInfos.find((info) => info.name === serverInfo.name);
+    if (!live) return undefined;
+    const groupServerConfig = serverConfigsByName.get(live.name);
+    const groupConfig = await getGroupServerConfig(group, live.name, groupServerConfig);
     if (Array.isArray(groupConfig?.resources) && groupConfig.resources.length === 0)
-      return false;
+      return undefined;
     if (matchTemplate) {
-      const templates = await getReadableResourceTemplates(
-        serverInfo,
-        uri,
-        group,
-        groupServerConfig,
-      );
-      return templates.some((template) =>
-        uriMatchesResourceTemplate(template.uriTemplate, uri),
-      );
+      const templates = await getReadableResourceTemplates(live, uri, group, groupServerConfig);
+      return templates.some((template) => uriMatchesResourceTemplate(template.uriTemplate, uri))
+        ? live
+        : undefined;
     }
-    const allowed = await filterResourcesByGroup(group, serverInfo.name, [{ uri }], groupServerConfig);
-    return allowed.length > 0;
+    const allowed = await filterResourcesByGroup(group, live.name, [{ uri }], groupServerConfig);
+    return allowed.length > 0 ? live : undefined;
   };
 
   const findResourceTemplateServer = async (
@@ -405,12 +402,17 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
         // the fallback loop below, so it needs the same idle guard: otherwise an
         // idle timer armed by an earlier read can close an on-demand upstream while
         // this read is still in flight.
-        const releaseOnDemandRead = beginOnDemandToolCall(server);
+        let releaseOnDemandRead = beginOnDemandToolCall(server);
         try {
           if (server.config?.startOnDemand && !server.client) {
             await ensureServerReady(server);
-            if (!(await isCurrentResourceReadAllowed(server, uri, lookupGroup)))
-              throw new Error(`Resource not found: ${uri}`);
+            const live = await resolveAllowedServer(server, uri, lookupGroup);
+            if (!live) throw new Error(`Resource not found: ${uri}`);
+            if (live !== server) {
+              releaseOnDemandRead?.();
+              server = live;
+              releaseOnDemandRead = beginOnDemandToolCall(server);
+            }
           }
           server.lastUsedAt = Date.now();
           if (!server.client) throw new Error(`Resource not found: ${uri}`);
@@ -450,20 +452,28 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
           // armed idle timer or an overlapping read cannot close the server mid-read,
           // then wake it the same way the call path does if it is not running.
           let releaseOnDemandRead: (() => void) | undefined;
+          let target = candidate;
           try {
             if (candidate.config?.startOnDemand && candidate.enabled !== false) {
               releaseOnDemandRead = beginOnDemandToolCall(candidate);
               if (!candidate.client) {
                 await ensureServerReady(candidate);
+                const live = await resolveAllowedServer(candidate, uri, lookupGroup);
+                if (!live) continue;
+                if (live !== candidate) {
+                  releaseOnDemandRead?.();
+                  target = live;
+                  releaseOnDemandRead = beginOnDemandToolCall(target);
+                }
               }
-              candidate.lastUsedAt = Date.now();
+              target.lastUsedAt = Date.now();
             }
-            if (!candidate.client) {
+            if (!target.client) {
               continue;
             }
             const candidateResult = readOptions
-              ? await candidate.client.readResource({ uri }, readOptions)
-              : await candidate.client.readResource({ uri });
+              ? await target.client.readResource({ uri }, readOptions)
+              : await target.client.readResource({ uri });
             if (candidateResult && Array.isArray(candidateResult.contents)) {
               result = candidateResult;
               break;
@@ -488,17 +498,23 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
         if (!templateServer) {
           throw new Error(`Resource not found: ${uri}`);
         }
-        const releaseOnDemandRead = beginOnDemandToolCall(templateServer);
+        let templateTarget = templateServer;
+        let releaseOnDemandRead = beginOnDemandToolCall(templateTarget);
         try {
-          if (templateServer.config?.startOnDemand) {
-            if (!templateServer.client) {
-              await ensureServerReady(templateServer);
-              if (!(await isCurrentResourceReadAllowed(templateServer, uri, lookupGroup, true)))
-                throw new Error(`Resource not found: ${uri}`);
+          if (templateTarget.config?.startOnDemand) {
+            if (!templateTarget.client) {
+              await ensureServerReady(templateTarget);
+              const live = await resolveAllowedServer(templateTarget, uri, lookupGroup, true);
+              if (!live) throw new Error(`Resource not found: ${uri}`);
+              if (live !== templateTarget) {
+                releaseOnDemandRead?.();
+                templateTarget = live;
+                releaseOnDemandRead = beginOnDemandToolCall(templateTarget);
+              }
             }
-            templateServer.lastUsedAt = Date.now();
+            templateTarget.lastUsedAt = Date.now();
           }
-          const client = templateServer.client;
+          const client = templateTarget.client;
           if (!client) {
             throw new Error(`Resource not found: ${uri}`);
           }
