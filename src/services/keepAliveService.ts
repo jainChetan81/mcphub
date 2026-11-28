@@ -163,7 +163,7 @@ export const setupClientKeepAlive = async (
       }
       current.status = 'disconnected';
       current.error = nextError;
-      await setupClientKeepAlive(serverInfo, serverConfig, options);
+      await setupClientKeepAlive(current, serverConfig, options);
     } finally {
       isChecking = false;
     }

@@ -278,25 +278,37 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
 
   // Reconfirm group/server policy after an on-demand wake: the server may
   // have restarted with different resources, or the group policy may have
-  // changed while it was disconnected. Returns false when the read must not
-  // proceed against this server.
+  // changed while it was disconnected. Identity is checked by name because
+  // a reconnect may have replaced the ServerInfo object. Returns false when
+  // the read must not proceed against this server.
   const isCurrentResourceReadAllowed = async (
     serverInfo: ServerInfo,
     uri: string,
     group: string | undefined,
+    matchTemplate = false,
   ): Promise<boolean> => {
     const serverConfig = await getServerDao().findById(serverInfo.name);
     if (serverConfig?.enabled === false) return false;
     if (serverConfig?.resources?.[uri]?.enabled === false) return false;
     const { filteredServerInfos, serverConfigsByName } =
       await getFilteredServerInfosForGroup(group);
-    if (!filteredServerInfos.includes(serverInfo)) return false;
-    const allowed = await filterResourcesByGroup(
-      group,
-      serverInfo.name,
-      [{ uri }],
-      serverConfigsByName.get(serverInfo.name),
-    );
+    if (!filteredServerInfos.some((info) => info.name === serverInfo.name)) return false;
+    const groupServerConfig = serverConfigsByName.get(serverInfo.name);
+    const groupConfig = await getGroupServerConfig(group, serverInfo.name, groupServerConfig);
+    if (Array.isArray(groupConfig?.resources) && groupConfig.resources.length === 0)
+      return false;
+    if (matchTemplate) {
+      const templates = await getReadableResourceTemplates(
+        serverInfo,
+        uri,
+        group,
+        groupServerConfig,
+      );
+      return templates.some((template) =>
+        uriMatchesResourceTemplate(template.uriTemplate, uri),
+      );
+    }
+    const allowed = await filterResourcesByGroup(group, serverInfo.name, [{ uri }], groupServerConfig);
     return allowed.length > 0;
   };
 
@@ -481,7 +493,7 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
           if (templateServer.config?.startOnDemand) {
             if (!templateServer.client) {
               await ensureServerReady(templateServer);
-              if (!(await isCurrentResourceReadAllowed(templateServer, uri, lookupGroup)))
+              if (!(await isCurrentResourceReadAllowed(templateServer, uri, lookupGroup, true)))
                 throw new Error(`Resource not found: ${uri}`);
             }
             templateServer.lastUsedAt = Date.now();

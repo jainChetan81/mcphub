@@ -128,6 +128,7 @@ jest.mock('../../src/config/index.js', () => ({
 }));
 
 import { Client } from '@modelcontextprotocol/client';
+import * as mcpService from '../../src/services/mcpService.js';
 import {
   cleanupAllServers,
   getMcpServer,
@@ -321,6 +322,38 @@ describe('resources/read through upstream resource templates', () => {
     expect((await read('x://items/2', 'restricted-session')).contents[0].text).toBe(
       'alpha:x://items/2',
     );
+  });
+
+  it('rechecks template selection (not the concrete URI) after waking a cold on-demand server', async () => {
+    const alpha = addUpstream('alpha', ['x://items/{id}']);
+    mockGroupFindByName.mockImplementation(async (name: string) =>
+      name === 'restricted'
+        ? { name, servers: [{ name: 'alpha', resources: ['x://items/{id}'] }] }
+        : null,
+    );
+    mockFindAll.mockResolvedValue([makeServerConfig('alpha', { startOnDemand: true })]);
+    mockFindById.mockImplementation(async (name: string) =>
+      makeServerConfig(name, { startOnDemand: true })
+    );
+    const createTransportSpy = jest
+      .spyOn(mcpService, 'createTransportFromConfig')
+      .mockResolvedValue({} as any);
+    try {
+      await start('alpha');
+      const server = getServerByName('alpha')!;
+      (server as any).config = { ...(server.config as object), startOnDemand: true, type: 'stdio', command: 'node' };
+      // Cold on-demand server: disconnected, no client, but cached templates.
+      server.status = 'disconnected';
+      (server as any).client = undefined;
+      expect(server.config?.startOnDemand).toBe(true);
+      const result = await read('x://items/2', 'restricted-session');
+      expect(alpha.readResource).toHaveBeenCalledWith({ uri: 'x://items/2' });
+      expect(result.contents[0].text).toBe('alpha:x://items/2');
+    } finally {
+      createTransportSpy.mockRestore();
+      const server = getServerByName('alpha');
+      if (server?.idleTimeoutId) clearTimeout(server.idleTimeoutId);
+    }
   });
 
   it('passes a binary blob response through unchanged', async () => {

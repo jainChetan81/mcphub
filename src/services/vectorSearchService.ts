@@ -1288,13 +1288,16 @@ interface EmbeddingSyncState {
   tools: Tool[];
   options: { reportProgress?: boolean };
   cancelled: boolean;
+  waiters: Array<{ resolve: () => void; reject: (error: unknown) => void }>;
 }
 
 const embeddingSyncInFlight = new Map<string, EmbeddingSyncState>();
 
-const cancelInFlightEmbeddingSync = (serverName: string): void => {
+const cancelInFlightEmbeddingSync = (serverName: string, except?: EmbeddingSyncState): void => {
   const state = embeddingSyncInFlight.get(serverName);
-  if (state) {
+  // A full sync whose tool set just emptied removes rows through this path;
+  // it must not cancel its own generation and drop a coalesced newer tool set.
+  if (state && state !== except) {
     state.cancelled = true;
     state.dirty = false;
     embeddingSyncInFlight.delete(serverName);
@@ -1322,7 +1325,9 @@ export const saveToolsAsVectorEmbeddings = async (
     inFlight.dirty = true;
     inFlight.tools = tools;
     inFlight.options = { reportProgress: options.reportProgress };
-    return;
+    return new Promise<void>((resolve, reject) => {
+      inFlight.waiters.push({ resolve, reject });
+    });
   }
 
   const state: EmbeddingSyncState = {
@@ -1330,6 +1335,14 @@ export const saveToolsAsVectorEmbeddings = async (
     tools,
     options: { reportProgress: options.reportProgress },
     cancelled: false,
+    waiters: [],
+  };
+  const settleWaiters = (fn: (w: { resolve: () => void; reject: (error: unknown) => void }) => void): void => {
+    const pending = state.waiters;
+    state.waiters = [];
+    for (const waiter of pending) {
+      try { fn(waiter); } catch { /* resolve/reject must not throw */ }
+    }
   };
   embeddingSyncInFlight.set(serverName, state);
   try {
@@ -1338,15 +1351,22 @@ export const saveToolsAsVectorEmbeddings = async (
       try {
         await saveToolsAsVectorEmbeddingsOnce(serverName, state.tools, {
           ...state.options,
+          syncState: state,
           isCurrent: () => !state.cancelled && embeddingSyncInFlight.get(serverName) === state,
         });
       } catch (error) {
         // A newer sync is pending, so run it instead of failing this one.
         if (!state.dirty || state.cancelled) {
+          settleWaiters((waiter) => waiter.reject(error));
           throw error;
         }
       }
     } while (state.dirty && !state.cancelled);
+    // Cancellation means the server is gone: nothing left to index.
+    settleWaiters((waiter) => waiter.resolve());
+  } catch (error) {
+    settleWaiters((waiter) => waiter.reject(error));
+    throw error;
   } finally {
     if (embeddingSyncInFlight.get(serverName) === state) {
       embeddingSyncInFlight.delete(serverName);
@@ -1361,6 +1381,7 @@ const saveToolsAsVectorEmbeddingsOnce = async (
     reportProgress?: boolean;
     partial?: boolean;
     isCurrent?: () => boolean;
+    syncState?: EmbeddingSyncState;
   } = {},
 ): Promise<void> => {
   tools = filterModelVisibleTools(tools);
@@ -1394,7 +1415,7 @@ const saveToolsAsVectorEmbeddingsOnce = async (
   try {
     if (tools.length === 0) {
       if (options.partial) return;
-      await removeServerToolEmbeddings(serverName);
+      await removeServerToolEmbeddings(serverName, options.syncState);
       return;
     }
 
@@ -1713,6 +1734,11 @@ const saveToolsAsVectorEmbeddingsOnce = async (
     });
     if (!persisted) return;
 
+    if (!partial && failedToolCount > 0 && toolEmbeddings.length === 0) {
+      emitProgress(toolEmbeddings.length, 'error');
+      throw new Error(`All ${failedToolCount} tool embeddings failed for server ${serverName}`);
+    }
+
     emitProgress(toolEmbeddings.length, 'completed');
 
     if (vectorDimensionsReset) {
@@ -1988,9 +2014,9 @@ export const getAllVectorizedTools = async (
  * Remove tool and server embeddings for a server
  * @param serverName Server name
  */
-export const removeServerToolEmbeddings = async (serverName: string): Promise<void> => {
+export const removeServerToolEmbeddings = async (serverName: string, except?: EmbeddingSyncState): Promise<void> => {
   invalidateEmbeddingBatches(serverName);
-  cancelInFlightEmbeddingSync(serverName);
+  cancelInFlightEmbeddingSync(serverName, except);
   await withEmbeddingMutation(async () => {
     try {
       const smartRoutingConfig = await getSmartRoutingConfig();

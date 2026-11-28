@@ -435,6 +435,29 @@ describe('setupClientKeepAlive', () => {
     expect(jest.getTimerCount()).toBe(1);
   });
 
+  it('re-arms recovery on the live entry after a ping failure', async () => {
+    jest.useFakeTimers();
+    const ping = jest.fn().mockRejectedValue(new Error('connect ECONNREFUSED'));
+    const serverInfo = makeServerInfo(
+      new StreamableHTTPClientTransport(new URL('https://example.com/mcp')),
+      ping,
+    );
+    let live: ServerInfo | undefined = serverInfo;
+    const reconnectServer = jest.fn().mockResolvedValue(undefined);
+    await setupClientKeepAlive(
+      serverInfo,
+      { type: 'streamable-http', url: 'https://example.com/mcp', enableKeepAlive: true },
+      { getServerInfo: () => live, reconnectServer },
+    );
+    // A reconnect replaces the entry with a shallow copy sharing the timer id.
+    live = { ...serverInfo, status: 'connected' } as ServerInfo;
+    await jest.advanceTimersByTimeAsync(60000);
+    expect(ping).toHaveBeenCalledTimes(1);
+    expect(live.status).toBe('disconnected');
+    // Recovery must be armed on the live entry, not the stale capture.
+    expect(live.keepAliveIntervalId).toBeDefined();
+  });
+
   it('does not schedule checks for stdio servers', async () => {
     jest.useFakeTimers();
     const serverInfo = makeServerInfo(undefined, jest.fn());

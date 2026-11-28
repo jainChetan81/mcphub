@@ -25,10 +25,8 @@ export type IssValidationResult =
   | { valid: true; checked: true }
   | { valid: false; checked: true; reason: string };
 
-const normalizeIss = (value: string | undefined): string | undefined => {
-  if (!value) return undefined;
-  return value.replace(/\/+$/, '');
-};
+const stripTrailingSlashes = (value: string): string =>
+  value.replace(/\/+$/, '');
 
 const originOf = (url: string | undefined): string | undefined => {
   if (!url) {
@@ -80,11 +78,17 @@ export const validateAuthorizationIss = (
     return { valid: true, checked: false };
   }
 
-  // Ignore trailing slashes: an issuer may advertise or return the same
-  // identifier with or without one (this broke the Tavily login flow).
-  const normIss = normalizeIss(iss);
-  const normExpected = expected.map(normalizeIss);
-  if (normIss !== undefined && normExpected.includes(normIss)) {
+  // A configured issuer is a complete identifier: RFC 9207 requires a simple
+  // string comparison against it.
+  if (expected.includes(iss)) {
+    return { valid: true, checked: true };
+  }
+  // Trailing-slash tolerance applies only to the origin fallback (URL.origin
+  // never carries a slash, but an AS may advertise its issuer with one).
+  if (
+    !ctx.configuredIssuer &&
+    stripTrailingSlashes(iss) === stripTrailingSlashes(expected[0])
+  ) {
     return { valid: true, checked: true };
   }
 

@@ -386,6 +386,57 @@ describe('vectorSearchService', () => {
       return { started, resume, config };
     };
 
+    it('makes a coalesced caller wait for the final run', async () => {
+      const { started, resume } = pauseGeneration();
+      const first = saveToolsAsVectorEmbeddings('redis', [tool]);
+      await started;
+      let secondSettled = false;
+      const second = saveToolsAsVectorEmbeddings('redis', [tool]).then(
+        () => { secondSettled = true; },
+        () => { secondSettled = true; },
+      );
+      // The coalesced call must still be pending while the first run is paused.
+      await Promise.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(secondSettled).toBe(false);
+      resume();
+      await Promise.all([first, second]);
+      expect(secondSettled).toBe(true);
+    });
+
+    it('keeps a coalesced newer tool set when the pass finds no tools', async () => {
+      const { started, resume } = pauseGeneration();
+      const first = saveToolsAsVectorEmbeddings('redis', [tool]);
+      await started;
+      // Newer full set arrives with zero tools while the first pass runs: the
+      // empty pass must remove rows without cancelling its own generation.
+      const second = saveToolsAsVectorEmbeddings('redis', []);
+      resume();
+      await Promise.all([first, second]);
+      expect(mockVectorRepository.deleteByServerName).toHaveBeenCalledWith('redis');
+    });
+
+    it('reports an error when every tool embedding fails', async () => {
+      mockGetSmartRoutingConfig.mockResolvedValue({
+        enabled: true,
+        dbUrl: 'postgres://localhost/test',
+        embeddingProvider: 'openai',
+        embeddingModel: 'text-embedding-3-small',
+        llmProviderBaseUrl: 'https://api.openai.com/v1',
+        llmProviderApiKey: 'sk-allfail-test',
+        basePacingDelayMs: 0,
+      });
+      mockVectorRepository.countByServerNameAndModel.mockResolvedValue(0);
+      const response = { data: [{ embedding: Array(100).fill(0.1) }] };
+      mockEmbeddingCreate
+        .mockReset()
+        .mockRejectedValueOnce(new Error('provider down'))
+        .mockResolvedValue(response);
+      await expect(saveToolsAsVectorEmbeddings('redis', [tool])).rejects.toThrow(
+        'All 1 tool embeddings failed',
+      );
+    });
+
     it('does not recreate rows when cleanup completes during generation', async () => {
       const { started, resume } = pauseGeneration();
       const sync = saveToolsAsVectorEmbeddings('redis', [tool]);
