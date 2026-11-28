@@ -309,6 +309,42 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
     return allowed.length > 0 ? live : undefined;
   };
 
+  // The live entry for a server name, or undefined once it was removed.
+  const findLiveServer = async (
+    name: string,
+    group: string | undefined,
+  ): Promise<ServerInfo | undefined> => {
+    const { filteredServerInfos } = await getFilteredServerInfosForGroup(group);
+    return filteredServerInfos.find((info) => info.name === name);
+  };
+
+  // Wake an on-demand server for a read and confirm the live entry may serve
+  // it. The entry can be replaced mid-wake: look the live object up by name,
+  // wake it when it has no client, and only then evaluate policy — the fresh
+  // entry carries no template cache until it has been woken.
+  // Returns undefined when the read must not proceed.
+  const wakeServerForRead = async (
+    entry: ServerInfo,
+    uri: string,
+    group: string | undefined,
+    matchTemplate: boolean,
+    release: (() => void) | undefined,
+  ): Promise<{ target: ServerInfo; release: (() => void) | undefined } | undefined> => {
+    await ensureServerReady(entry);
+    let target = await findLiveServer(entry.name, group);
+    if (!target) return undefined;
+    if (target !== entry) {
+      release?.();
+      release = beginOnDemandToolCall(target);
+    }
+    if (!target.client) {
+      await ensureServerReady(target);
+    }
+    const allowed = await resolveAllowedServer(target, uri, group, matchTemplate);
+    if (!allowed || !target.client) return undefined;
+    return { target, release };
+  };
+
   const findResourceTemplateServer = async (
     uri: string,
     lookupGroup: string | undefined,
@@ -405,14 +441,10 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
         let releaseOnDemandRead = beginOnDemandToolCall(server);
         try {
           if (server.config?.startOnDemand && !server.client) {
-            await ensureServerReady(server);
-            const live = await resolveAllowedServer(server, uri, lookupGroup);
-            if (!live) throw new Error(`Resource not found: ${uri}`);
-            if (live !== server) {
-              releaseOnDemandRead?.();
-              server = live;
-              releaseOnDemandRead = beginOnDemandToolCall(server);
-            }
+            const woken = await wakeServerForRead(server, uri, lookupGroup, false, releaseOnDemandRead);
+            if (!woken) throw new Error(`Resource not found: ${uri}`);
+            server = woken.target;
+            releaseOnDemandRead = woken.release;
           }
           server.lastUsedAt = Date.now();
           if (!server.client) throw new Error(`Resource not found: ${uri}`);
@@ -457,14 +489,10 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
             if (candidate.config?.startOnDemand && candidate.enabled !== false) {
               releaseOnDemandRead = beginOnDemandToolCall(candidate);
               if (!candidate.client) {
-                await ensureServerReady(candidate);
-                const live = await resolveAllowedServer(candidate, uri, lookupGroup);
-                if (!live) continue;
-                if (live !== candidate) {
-                  releaseOnDemandRead?.();
-                  target = live;
-                  releaseOnDemandRead = beginOnDemandToolCall(target);
-                }
+                const woken = await wakeServerForRead(candidate, uri, lookupGroup, false, releaseOnDemandRead);
+                if (!woken) continue;
+                target = woken.target;
+                releaseOnDemandRead = woken.release;
               }
               target.lastUsedAt = Date.now();
             }
@@ -503,14 +531,10 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
         try {
           if (templateTarget.config?.startOnDemand) {
             if (!templateTarget.client) {
-              await ensureServerReady(templateTarget);
-              const live = await resolveAllowedServer(templateTarget, uri, lookupGroup, true);
-              if (!live) throw new Error(`Resource not found: ${uri}`);
-              if (live !== templateTarget) {
-                releaseOnDemandRead?.();
-                templateTarget = live;
-                releaseOnDemandRead = beginOnDemandToolCall(templateTarget);
-              }
+              const woken = await wakeServerForRead(templateTarget, uri, lookupGroup, true, releaseOnDemandRead);
+              if (!woken) throw new Error(`Resource not found: ${uri}`);
+              templateTarget = woken.target;
+              releaseOnDemandRead = woken.release;
             }
             templateTarget.lastUsedAt = Date.now();
           }

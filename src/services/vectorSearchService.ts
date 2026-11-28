@@ -1194,7 +1194,7 @@ const keepStoredToolSetHash = async (
   toolName: string,
 ): Promise<string> => {
   const existing = await repository.findByContentIdentity('tool', `${serverName}:${toolName}`);
-  const stored = (existing?.metadata as { toolSetHash?: unknown } | undefined)?.toolSetHash;
+  const stored = (parseEmbeddingMetadata(existing?.metadata) as { toolSetHash?: unknown } | null)?.toolSetHash;
   return typeof stored === 'string' ? stored : '';
 };
 
@@ -1561,6 +1561,7 @@ const saveToolsAsVectorEmbeddingsOnce = async (
       embedding: number[];
     }> = [];
     let failedToolCount = 0;
+    let consecutiveFailures = 0;
 
     let vectorDimensionsReset = false;
 
@@ -1578,18 +1579,27 @@ const saveToolsAsVectorEmbeddingsOnce = async (
       try {
         const embedding = await generateEmbedding(searchableText, 'document', smartRoutingConfig);
         toolEmbeddings.push({ tool, searchableText, embedding });
+        consecutiveFailures = 0;
         emitProgress(_toolIdx + 1, 'in_progress');
       } catch (error: any) {
         // One failed tool must not discard the rest of the batch. The failed tool is
         // left unembedded, and the stored hash stays empty so the next sync retries it.
         failedToolCount++;
+        consecutiveFailures++;
         const status = extractErrorStatus(error);
+        emitProgress(_toolIdx + 1, 'error');
         logger.warn('[EMBED_SYNC_ERROR] Failed while embedding tool', {
           serverName,
           toolName: tool.name,
           status: status ?? 'unknown',
           error: summarizeErrorForLogging(error),
         });
+        // Systemic failures (auth, rate limit) or a streak of failures mean the
+        // rest of the batch would fail the same way: stop burning quota and
+        // retry the whole set on the next sync.
+        if (status === 401 || status === 403 || status === 429 || consecutiveFailures >= 3) {
+          break;
+        }
       }
     }
 
@@ -1714,8 +1724,10 @@ const saveToolsAsVectorEmbeddingsOnce = async (
         }
       }
 
-      // A partial update leaves the server-level row untouched; a full sync repairs it.
-      if (!partial) {
+      // A partial update leaves the server-level row untouched; a full sync repairs
+      // it only when the server text actually embedded (metadata failure throws
+      // above, so an empty vector here would corrupt the row).
+      if (!partial && serverEmbedding.length > 0) {
         if (skipped()) return false;
         await vectorRepository.saveEmbedding(
           'server',

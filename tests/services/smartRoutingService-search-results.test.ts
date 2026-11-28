@@ -127,6 +127,28 @@ describe('smartRoutingService search_tools results', () => {
     );
   });
 
+  it('leaves the search unscoped when a server has no cached tools', async () => {
+    initSmartRoutingService(
+      () => [
+        { name: 'chat', status: 'connected', enabled: true, tools: chatTools },
+        { name: 'notes', status: 'connected', enabled: true, tools: [] },
+      ] as any,
+      jest.fn(async (_serverName, tools: any[]) => tools),
+      jest.fn(async (_group, _serverName, tools) => tools),
+    );
+    mockGetServersInGroup.mockResolvedValue(['chat', 'notes']);
+    await search();
+
+    // No allow-list: the uncached server may hold embedded tools the cache lacks.
+    expect(mockSearchToolsByVector).toHaveBeenCalledWith(
+      expect.any(String),
+      10,
+      expect.any(Number),
+      ['chat', 'notes'],
+    );
+    expect(mockSearchToolsByVector.mock.calls[0]).toHaveLength(4);
+  });
+
   it('sends only canonical policy-eligible candidates into ranking/top-k', async () => {
     mockGetPolicyConfig.mockResolvedValue({
       toolPolicies: [

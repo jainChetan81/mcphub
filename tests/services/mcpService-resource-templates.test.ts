@@ -324,6 +324,53 @@ describe('resources/read through upstream resource templates', () => {
     );
   });
 
+  it('reads with the just-started client when the entry is replaced mid-wake', async () => {
+    const alpha = addUpstream('alpha', ['x://items/{id}']);
+    mockGroupFindByName.mockImplementation(async (name: string) =>
+      name === 'restricted'
+        ? { name, servers: [{ name: 'alpha', resources: ['x://items/{id}'] }] }
+        : null,
+    );
+    mockFindById.mockImplementation(async (name: string) =>
+      makeServerConfig(name, { startOnDemand: true })
+    );
+    const createTransportSpy = jest
+      .spyOn(mcpService, 'createTransportFromConfig')
+      .mockResolvedValue({} as any);
+    const freshEntry = () => ({
+      name: 'alpha',
+      status: 'disconnected',
+      enabled: true,
+      error: null,
+      tools: [],
+      prompts: [],
+      resources: [],
+      options: {},
+      config: { startOnDemand: true, type: 'stdio', command: 'node' },
+    });
+    let stale: any;
+    try {
+      await start('alpha');
+      stale = getServerByName('alpha')!;
+      stale.config = { ...stale.config, startOnDemand: true, type: 'stdio', command: 'node' };
+      stale.status = 'disconnected';
+      stale.client = undefined;
+      // The entry is replaced while the wake below is in flight.
+      createTransportSpy.mockImplementationOnce(async () => {
+        mcpService.setServerInfosForTest([freshEntry() as any]);
+        return {};
+      });
+      const result = await read('x://items/2', 'restricted-session');
+      expect(alpha.readResource).toHaveBeenCalledWith({ uri: 'x://items/2' });
+      expect(result.contents[0].text).toBe('alpha:x://items/2');
+    } finally {
+      createTransportSpy.mockRestore();
+      for (const entry of [stale, getServerByName('alpha')]) {
+        if (entry?.idleTimeoutId) clearTimeout(entry.idleTimeoutId);
+      }
+    }
+  });
+
   it('rechecks template selection (not the concrete URI) after waking a cold on-demand server', async () => {
     const alpha = addUpstream('alpha', ['x://items/{id}']);
     mockGroupFindByName.mockImplementation(async (name: string) =>

@@ -3651,6 +3651,9 @@ function checkAuthError(result: any) {
 // initializeClientsFromSettings rebuild drops it if it is no longer configured).
 export function closeServer(name: string) {
   principalRuntimes.invalidate({ serverName: name });
+  // A server whose transport never came up retries with backoff; removing or
+  // disabling it must stop the timer or reconnectServer keeps firing.
+  clearTransportRetry(name);
   const serverInfo = serverInfos.find((serverInfo) => serverInfo.name === name);
   if (serverInfo) {
     closeServerRuntime(serverInfo);

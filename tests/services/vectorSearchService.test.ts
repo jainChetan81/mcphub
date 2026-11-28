@@ -416,6 +416,35 @@ describe('vectorSearchService', () => {
       expect(mockVectorRepository.deleteByServerName).toHaveBeenCalledWith('redis');
     });
 
+    it('aborts the batch on a systemic embedding failure', async () => {
+      mockGetSmartRoutingConfig.mockResolvedValue({
+        enabled: true,
+        dbUrl: 'postgres://localhost/test',
+        embeddingProvider: 'openai',
+        embeddingModel: 'text-embedding-3-small',
+        llmProviderBaseUrl: 'https://api.openai.com/v1',
+        llmProviderApiKey: 'sk-systemic-test',
+        basePacingDelayMs: 0,
+      });
+      mockVectorRepository.countByServerNameAndModel.mockResolvedValue(0);
+      const authError = Object.assign(new Error('invalid key'), { status: 401 });
+      const response = { data: [{ embedding: Array(100).fill(0.1) }] };
+      mockEmbeddingCreate.mockReset().mockRejectedValueOnce(authError).mockResolvedValue(response);
+      const tools = [1, 2, 3, 4].map((n) => ({ name: 'tool-' + n, description: 'd', inputSchema: {} }));
+      await expect(
+        saveToolsAsVectorEmbeddings('redis', tools as any, { reportProgress: true }),
+      ).rejects.toThrow(
+        'All 1 tool embeddings failed',
+      );
+      // The remaining tools are never attempted: one tool try plus the server
+      // metadata try (which succeeds), instead of four tool tries.
+      expect(mockEmbeddingCreate).toHaveBeenCalledTimes(2);
+      const errorEvents = mockEmitStreamEvent.mock.calls.filter(
+        ([event]: any) => event?.progress?.status === 'error',
+      );
+      expect(errorEvents.length).toBeGreaterThan(0);
+    });
+
     it('reports an error when every tool embedding fails', async () => {
       mockGetSmartRoutingConfig.mockResolvedValue({
         enabled: true,
