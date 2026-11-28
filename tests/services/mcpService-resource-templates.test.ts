@@ -324,6 +324,56 @@ describe('resources/read through upstream resource templates', () => {
     );
   });
 
+  it('releases both idle guards when the replacement wake throws', async () => {
+    const alpha = addUpstream('alpha', ['x://items/{id}']);
+    mockGroupFindByName.mockImplementation(async (name: string) =>
+      name === 'restricted'
+        ? { name, servers: [{ name: 'alpha', resources: ['x://items/{id}'] }] }
+        : null,
+    );
+    mockFindById.mockImplementation(async (name: string) =>
+      makeServerConfig(name, { startOnDemand: true })
+    );
+    const createTransportSpy = jest
+      .spyOn(mcpService, 'createTransportFromConfig')
+      .mockResolvedValue({} as any);
+    const freshEntry = () => ({
+      name: 'alpha',
+      status: 'disconnected',
+      enabled: true,
+      error: null,
+      tools: [],
+      prompts: [],
+      resources: [],
+      options: {},
+      config: { startOnDemand: true, type: 'stdio', command: 'node' },
+    });
+    let stale: any;
+    try {
+      await start('alpha');
+      stale = getServerByName('alpha')!;
+      stale.config = { ...stale.config, startOnDemand: true, type: 'stdio', command: 'node' };
+      stale.status = 'disconnected';
+      stale.client = undefined;
+      createTransportSpy
+        .mockImplementationOnce(async () => {
+          mcpService.setServerInfosForTest([freshEntry() as any]);
+          return {};
+        })
+        .mockRejectedValueOnce(new Error('spawn fail'));
+      const result = await read('x://items/2', 'restricted-session');
+      expect(alpha.readResource).not.toHaveBeenCalled();
+      expect(result.contents[0].text).toContain('Error');
+      expect(stale.activeToolCalls ?? 0).toBe(0);
+      expect(getServerByName('alpha')?.activeToolCalls ?? 0).toBe(0);
+    } finally {
+      createTransportSpy.mockRestore();
+      for (const entry of [stale, getServerByName('alpha')]) {
+        if (entry?.idleTimeoutId) clearTimeout(entry.idleTimeoutId);
+      }
+    }
+  });
+
   it('reads with the just-started client when the entry is replaced mid-wake', async () => {
     const alpha = addUpstream('alpha', ['x://items/{id}']);
     mockGroupFindByName.mockImplementation(async (name: string) =>
@@ -363,6 +413,59 @@ describe('resources/read through upstream resource templates', () => {
       const result = await read('x://items/2', 'restricted-session');
       expect(alpha.readResource).toHaveBeenCalledWith({ uri: 'x://items/2' });
       expect(result.contents[0].text).toBe('alpha:x://items/2');
+    // Exactly one release per acquired guard on both entries.
+    expect(stale.activeToolCalls ?? 0).toBe(0);
+    expect(getServerByName('alpha')?.activeToolCalls ?? 0).toBe(0);
+    } finally {
+      createTransportSpy.mockRestore();
+      for (const entry of [stale, getServerByName('alpha')]) {
+        if (entry?.idleTimeoutId) clearTimeout(entry.idleTimeoutId);
+      }
+    }
+  });
+
+  it('releases both idle guards when policy denies the replaced entry', async () => {
+    const alpha = addUpstream('alpha', ['x://items/{id}']);
+    let allowGroup = true;
+    mockGroupFindByName.mockImplementation(async (name: string) =>
+      allowGroup && name === 'restricted'
+        ? { name, servers: [{ name: 'alpha', resources: ['x://items/{id}'] }] }
+        : null,
+    );
+    mockFindById.mockImplementation(async (name: string) =>
+      makeServerConfig(name, { startOnDemand: true })
+    );
+    const createTransportSpy = jest
+      .spyOn(mcpService, 'createTransportFromConfig')
+      .mockResolvedValue({} as any);
+    const freshEntry = () => ({
+      name: 'alpha',
+      status: 'disconnected',
+      enabled: true,
+      error: null,
+      tools: [],
+      prompts: [],
+      resources: [],
+      options: {},
+      config: { startOnDemand: true, type: 'stdio', command: 'node' },
+    });
+    let stale: any;
+    try {
+      await start('alpha');
+      stale = getServerByName('alpha')!;
+      stale.config = { ...stale.config, startOnDemand: true, type: 'stdio', command: 'node' };
+      stale.status = 'disconnected';
+      stale.client = undefined;
+      createTransportSpy.mockImplementationOnce(async () => {
+        allowGroup = false;
+        mcpService.setServerInfosForTest([freshEntry() as any]);
+        return {};
+      });
+      const result = await read('x://items/2', 'restricted-session');
+      expect(alpha.readResource).not.toHaveBeenCalled();
+      expect(result.contents[0].text).toContain('Resource not found');
+      expect(stale.activeToolCalls ?? 0).toBe(0);
+      expect(getServerByName('alpha')?.activeToolCalls ?? 0).toBe(0);
     } finally {
       createTransportSpy.mockRestore();
       for (const entry of [stale, getServerByName('alpha')]) {

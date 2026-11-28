@@ -41,9 +41,6 @@ export const setupClientKeepAlive = async (
     serverInfo.keepAliveIntervalId = undefined;
   }
 
-  const canRetry = (): boolean =>
-    serverInfo.enabled !== false && serverInfo.status === 'disconnected';
-
   if (serverInfo.enabled === false || serverInfo.status === 'oauth_required') {
     serverInfo.recovery = undefined;
     return;
@@ -56,21 +53,27 @@ export const setupClientKeepAlive = async (
     const ceiling = Math.min(300000, 10000 * 2 ** Math.min(recovery.attempts, 5));
     const delay = Math.round(ceiling * (0.5 + Math.random() * 0.5));
     recovery.nextAttemptAt = Date.now() + delay;
-    serverInfo.keepAliveIntervalId = setTimeout(async () => {
-      serverInfo.keepAliveIntervalId = undefined;
+    // The entry may have been replaced while the timer is pending: only the
+    // live entry that still holds this timer and reads disconnected reconnects.
+    const timer = setTimeout(async () => {
+      const live = options.getServerInfo ? options.getServerInfo(serverInfo.name) : serverInfo;
+      if (live?.keepAliveIntervalId !== timer) return;
+      live.keepAliveIntervalId = undefined;
       recovery.nextAttemptAt = undefined;
-      if (!canRetry()) return;
+      const liveDisabled = !(live.enabled ?? true);
+      if (liveDisabled || live.status !== 'disconnected') return;
       recovery.attempts += 1;
       recovery.lastAttemptAt = Date.now();
       try {
-        await options.reconnectServer!(serverInfo.name);
+        await options.reconnectServer!(live.name);
       } catch (error) {
-        if (canRetry() && serverInfo.recovery === recovery) {
-          serverInfo.error = `Reconnect failed: ${formatErrorForLogging(error)}`;
-          await setupClientKeepAlive(serverInfo, serverConfig, options);
+        if (!liveDisabled && live.status === 'disconnected' && live.recovery === recovery) {
+          live.error = `Reconnect failed: ${formatErrorForLogging(error)}`;
+          await setupClientKeepAlive(live, serverConfig, options);
         }
       }
     }, delay);
+    serverInfo.keepAliveIntervalId = timer;
     return;
   }
 

@@ -179,7 +179,11 @@ export const createOnDemandLifecycle = (dependencies: OnDemandLifecycleDependenc
 
     clearIdleShutdown(serverInfo);
     serverInfo.activeToolCalls = (serverInfo.activeToolCalls ?? 0) + 1;
+    // Idempotent: a swapped wake path must never decrement twice for one guard.
+    let released = false;
     return () => {
+      if (released) return;
+      released = true;
       serverInfo.activeToolCalls = serverInfo.activeToolCalls! - 1;
       scheduleIdleShutdown(serverInfo);
     };

@@ -1562,6 +1562,7 @@ const saveToolsAsVectorEmbeddingsOnce = async (
     }> = [];
     let failedToolCount = 0;
     let consecutiveFailures = 0;
+    let systemicBreak = false;
 
     let vectorDimensionsReset = false;
 
@@ -1598,6 +1599,7 @@ const saveToolsAsVectorEmbeddingsOnce = async (
         // rest of the batch would fail the same way: stop burning quota and
         // retry the whole set on the next sync.
         if (status === 401 || status === 403 || status === 429 || consecutiveFailures >= 3) {
+          if (status === 401 || status === 403 || status === 429) systemicBreak = true;
           break;
         }
       }
@@ -1749,6 +1751,12 @@ const saveToolsAsVectorEmbeddingsOnce = async (
     if (failedToolCount > 0 && toolEmbeddings.length === 0) {
       emitProgress(toolEmbeddings.length, 'error');
       throw new Error(`All ${failedToolCount} tool embeddings failed for server ${serverName}`);
+    }
+    // A systemic break with partial results must not resolve successfully:
+    // callers cannot otherwise detect that tools were dropped.
+    if (systemicBreak) {
+      emitProgress(toolEmbeddings.length, 'error');
+      throw new Error(`Embedding aborted on systemic error for server ${serverName}`);
     }
 
     // A degraded sync still resolves with the tools that embedded, but it must

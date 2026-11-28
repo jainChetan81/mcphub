@@ -416,6 +416,32 @@ describe('vectorSearchService', () => {
       expect(mockVectorRepository.deleteByServerName).toHaveBeenCalledWith('redis');
     });
 
+    it('rejects a systemic break even when some tools embedded', async () => {
+      mockGetSmartRoutingConfig.mockResolvedValue({
+        enabled: true,
+        dbUrl: 'postgres://localhost/test',
+        embeddingProvider: 'openai',
+        embeddingModel: 'text-embedding-3-small',
+        llmProviderBaseUrl: 'https://api.openai.com/v1',
+        llmProviderApiKey: 'sk-systemic-partial-test',
+        basePacingDelayMs: 0,
+      });
+      mockVectorRepository.countByServerNameAndModel.mockResolvedValue(0);
+      const response = { data: [{ embedding: Array(100).fill(0.1) }] };
+      const authError = Object.assign(new Error('invalid key'), { status: 401 });
+      mockEmbeddingCreate
+        .mockReset()
+        .mockResolvedValueOnce(response)
+        .mockRejectedValueOnce(authError)
+        .mockResolvedValue(response);
+      const tools = [1, 2, 3].map((n) => ({ name: 'tool-' + n, description: 'd', inputSchema: {} }));
+      await expect(
+        saveToolsAsVectorEmbeddings('redis', tools as any, { reportProgress: true }),
+      ).rejects.toThrow('aborted on systemic error');
+      // The embedded tool row is kept, but callers still see the failure.
+      expect(mockVectorRepository.saveEmbedding).toHaveBeenCalled();
+    });
+
     it('aborts the batch on a systemic embedding failure', async () => {
       mockGetSmartRoutingConfig.mockResolvedValue({
         enabled: true,

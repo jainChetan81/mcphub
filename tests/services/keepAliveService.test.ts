@@ -503,6 +503,24 @@ describe('setupClientKeepAlive', () => {
     expect(serverInfo.status).toBe('disconnected');
   });
 
+  it('does not reconnect a replaced entry from a stale recovery timer', async () => {
+    jest.useFakeTimers();
+    const serverInfo = makeServerInfo(undefined, jest.fn(), 'disconnected');
+    serverInfo.transport = new StreamableHTTPClientTransport(new URL('https://example.com/mcp'));
+    let live: ServerInfo | undefined = serverInfo;
+    const reconnectServer = jest.fn().mockResolvedValue(undefined);
+    await setupClientKeepAlive(
+      serverInfo,
+      { type: 'streamable-http', url: 'https://example.com/mcp' },
+      { getServerInfo: () => live, reconnectServer },
+    );
+    // The entry is replaced by a connected one before the backoff fires.
+    live = { ...serverInfo, status: 'connected' } as ServerInfo;
+    await jest.advanceTimersByTimeAsync(20000);
+    expect(reconnectServer).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   it('does not schedule checks for stdio servers', async () => {
     jest.useFakeTimers();
     const serverInfo = makeServerInfo(undefined, jest.fn());

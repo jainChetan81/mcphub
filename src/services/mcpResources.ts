@@ -322,27 +322,41 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
   // it. The entry can be replaced mid-wake: look the live object up by name,
   // wake it when it has no client, and only then evaluate policy — the fresh
   // entry carries no template cache until it has been woken.
-  // Returns undefined when the read must not proceed.
+  // The guard holder is updated in place so the caller's finally always
+  // releases exactly the live guard: the helper releases before returning
+  // undefined or throwing. Returns the entry to read from, if any.
   const wakeServerForRead = async (
     entry: ServerInfo,
     uri: string,
     group: string | undefined,
     matchTemplate: boolean,
-    release: (() => void) | undefined,
-  ): Promise<{ target: ServerInfo; release: (() => void) | undefined } | undefined> => {
-    await ensureServerReady(entry);
-    let target = await findLiveServer(entry.name, group);
-    if (!target) return undefined;
-    if (target !== entry) {
-      release?.();
-      release = beginOnDemandToolCall(target);
+    guard: { release: (() => void) | undefined },
+  ): Promise<ServerInfo | undefined> => {
+    const settle = (target: ServerInfo | undefined): ServerInfo | undefined => {
+      if (!target) {
+        guard.release?.();
+        guard.release = undefined;
+      }
+      return target;
+    };
+    try {
+      await ensureServerReady(entry);
+      let target = await findLiveServer(entry.name, group);
+      if (!target) return settle(undefined);
+      if (target !== entry) {
+        guard.release?.();
+        guard.release = beginOnDemandToolCall(target);
+      }
+      if (!target.client) {
+        await ensureServerReady(target);
+      }
+      const allowed = await resolveAllowedServer(target, uri, group, matchTemplate);
+      if (!allowed || !target.client) return settle(undefined);
+      return target;
+    } catch (error) {
+      settle(undefined);
+      throw error;
     }
-    if (!target.client) {
-      await ensureServerReady(target);
-    }
-    const allowed = await resolveAllowedServer(target, uri, group, matchTemplate);
-    if (!allowed || !target.client) return undefined;
-    return { target, release };
   };
 
   const findResourceTemplateServer = async (
@@ -438,13 +452,12 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
         // the fallback loop below, so it needs the same idle guard: otherwise an
         // idle timer armed by an earlier read can close an on-demand upstream while
         // this read is still in flight.
-        let releaseOnDemandRead = beginOnDemandToolCall(server);
+        const guard = { release: beginOnDemandToolCall(server) };
         try {
           if (server.config?.startOnDemand && !server.client) {
-            const woken = await wakeServerForRead(server, uri, lookupGroup, false, releaseOnDemandRead);
-            if (!woken) throw new Error(`Resource not found: ${uri}`);
-            server = woken.target;
-            releaseOnDemandRead = woken.release;
+            const target = await wakeServerForRead(server, uri, lookupGroup, false, guard);
+            if (!target) throw new Error(`Resource not found: ${uri}`);
+            server = target;
           }
           server.lastUsedAt = Date.now();
           if (!server.client) throw new Error(`Resource not found: ${uri}`);
@@ -452,7 +465,7 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
             ? await server.client.readResource({ uri }, readOptions)
             : await server.client.readResource({ uri });
         } finally {
-          releaseOnDemandRead?.();
+          guard.release?.();
         }
         if (!result || !Array.isArray(result.contents)) {
           throw new Error(`Failed to read resource: ${uri}`);
@@ -483,16 +496,15 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
           // woken it. Hold off its idle shutdown for every read, awake or not, so an
           // armed idle timer or an overlapping read cannot close the server mid-read,
           // then wake it the same way the call path does if it is not running.
-          let releaseOnDemandRead: (() => void) | undefined;
+          const guard: { release: (() => void) | undefined } = { release: undefined };
           let target = candidate;
           try {
             if (candidate.config?.startOnDemand && candidate.enabled !== false) {
-              releaseOnDemandRead = beginOnDemandToolCall(candidate);
+              guard.release = beginOnDemandToolCall(candidate);
               if (!candidate.client) {
-                const woken = await wakeServerForRead(candidate, uri, lookupGroup, false, releaseOnDemandRead);
+                const woken = await wakeServerForRead(candidate, uri, lookupGroup, false, guard);
                 if (!woken) continue;
-                target = woken.target;
-                releaseOnDemandRead = woken.release;
+                target = woken;
               }
               target.lastUsedAt = Date.now();
             }
@@ -509,7 +521,7 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
           } catch {
             // This candidate doesn't own the resource (or failed to wake); try the next one.
           } finally {
-            releaseOnDemandRead?.();
+            guard.release?.();
           }
         }
 
@@ -527,14 +539,13 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
           throw new Error(`Resource not found: ${uri}`);
         }
         let templateTarget = templateServer;
-        let releaseOnDemandRead = beginOnDemandToolCall(templateTarget);
+        const guard = { release: beginOnDemandToolCall(templateTarget) };
         try {
           if (templateTarget.config?.startOnDemand) {
             if (!templateTarget.client) {
-              const woken = await wakeServerForRead(templateTarget, uri, lookupGroup, true, releaseOnDemandRead);
-              if (!woken) throw new Error(`Resource not found: ${uri}`);
-              templateTarget = woken.target;
-              releaseOnDemandRead = woken.release;
+              const target = await wakeServerForRead(templateTarget, uri, lookupGroup, true, guard);
+              if (!target) throw new Error(`Resource not found: ${uri}`);
+              templateTarget = target;
             }
             templateTarget.lastUsedAt = Date.now();
           }
@@ -546,7 +557,7 @@ export const createResourceHandlers = (dependencies: ResourceRoutingDependencies
             ? await client.readResource({ uri }, readOptions)
             : await client.readResource({ uri });
         } finally {
-          releaseOnDemandRead?.();
+          guard.release?.();
         }
         if (!result || !Array.isArray(result.contents)) {
           throw new Error(`Failed to read resource: ${uri}`);
